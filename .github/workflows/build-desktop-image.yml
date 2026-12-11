@@ -34,7 +34,6 @@ jobs:
       contents: write # only the release step needs this
     env:
       ROCKET_REF: ${{ inputs.rocket_ref }}
-      W: ${{ runner.temp }}/build
     steps:
       - name: Check the Rocket commit input
         run: |
@@ -42,6 +41,7 @@ jobs:
             echo "rocket_ref must be a full 40-character commit SHA" >&2
             exit 1
           fi
+          echo "W=$RUNNER_TEMP/build" >> "$GITHUB_ENV"
 
       - name: Check out this repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
