@@ -72,6 +72,12 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+          echo "--- kvm diagnostics"
+          ls -l /dev/kvm || echo "no /dev/kvm"
+          id
+          grep -E -o 'vmx|svm' /proc/cpuinfo | sort | uniq -c || true
+          lsmod | grep -E 'kvm' || echo "no kvm modules loaded"
+          echo "---"
           test -w /dev/kvm
           sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils ubuntu-keyring gpgv
