@@ -1,0 +1,173 @@
+name: build-desktop-image
+
+# Builds the Ubuntu 24.04 desktop image on a GitHub-hosted runner. Manual trigger only.
+# Every step must pass before anything is published. A cloud-init error, a failed verification check,
+# a secret found on disk, or a failed boot test stops the run before the release step.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rocket_ref:
+        description: "darkness22s/rocket commit to build from (full 40-character SHA)"
+        required: true
+        default: "a8dfb281831bea855bbd6048acbf2caa35a02207"
+        type: string
+      publish:
+        description: "Create a GitHub release with the image when every check passes"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-desktop-image
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build, check and publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: write # only the release step needs this
+    env:
+      ROCKET_REF: ${{ inputs.rocket_ref }}
+      W: ${{ runner.temp }}/build
+    steps:
+      - name: Check the Rocket commit input
+        run: |
+          if ! [[ "$ROCKET_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "rocket_ref must be a full 40-character commit SHA" >&2
+            exit 1
+          fi
+
+      - name: Check out this repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Check out Rocket at the pinned commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: darkness22s/rocket
+          ref: ${{ inputs.rocket_ref }}
+          path: rocket
+          persist-credentials: false
+
+      - name: Check the Rocket checkout
+        run: |
+          set -euo pipefail
+          test "$(git -C rocket rev-parse HEAD)" = "$ROCKET_REF"
+          test -f rocket/src/seed.js
+          test -f rocket/src/look.js
+          test -f rocket/src/wallpaper.js
+
+      - name: Prepare the host (KVM, QEMU, keyring, disk space)
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          df -h /
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -w /dev/kvm
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils ubuntu-keyring gpgv
+          qemu-system-x86_64 --version | head -1
+          node --version
+          mkdir -p "$W"
+
+      - name: Download and verify the Ubuntu 24.04 cloud image
+        run: bash scripts/fetch-base.sh "$W/base"
+
+      - name: Make the build's throwaway secrets and Rocket's desktop user-data
+        run: |
+          set -euo pipefail
+          ssh-keygen -q -t ed25519 -N '' -C rocket-image-build -f "$W/id_ed25519"
+          # Keep the throwaway values out of the logs. They are never printed.
+          awk '{print $2}' "$W/id_ed25519.pub" | while read -r v; do echo "::add-mask::$v"; done
+          while read -r v; do echo "::add-mask::$v"; done < "$W/vnc-password.txt"
+          node scripts/make-seed.js rocket/src "$W" "$W/id_ed25519.pub"
+
+      - name: Boot the Ubuntu image with Rocket's desktop user-data
+        run: |
+          set -euo pipefail
+          qemu-img create -f qcow2 -F qcow2 -b "$W/base/noble-server-cloudimg-amd64.img" "$W/build.qcow2" 25G
+          bash scripts/boot.sh "$W/build.qcow2" "$W/seedroot" rocket-image-build "$W"
+          source scripts/lib.sh
+          wait_for_ssh "$W" 1200
+
+      - name: Wait for cloud-init and fail on any cloud-init error
+        run: |
+          set -euo pipefail
+          source scripts/lib.sh
+          timeout 5400 ssh "${SSH_OPTS[@]}" ubuntu@127.0.0.1 'sudo cloud-init status --wait >/dev/null 2>&1; true' \
+            || { echo "cloud-init did not finish within 90 minutes" >&2; exit 1; }
+          vm 'sudo cloud-init status --format json' > "$W/status.json" || true
+          vm 'sudo cat /run/cloud-init/result.json' > "$W/result.json"
+          python3 -I scripts/check-cloud-init.py "$W/status.json" "$W/result.json"
+
+      - name: Verify the desktop works
+        run: |
+          set -euo pipefail
+          source scripts/lib.sh
+          vm_sudo_script scripts/guest-verify.sh
+          vm_sudo_script scripts/guest-packages.sh > "$W/installed-packages.txt"
+          vm 'cat /etc/cloud/build.info' > "$W/build.info" || echo "no /etc/cloud/build.info" > "$W/build.info"
+          echo "installed packages: $(wc -l < "$W/installed-packages.txt")"
+
+      - name: Remove the build's keys and secrets, scan the disk, power off
+        run: |
+          set -euo pipefail
+          source scripts/lib.sh
+          printf '%s\n' "$(cat "$W/vnc-password.txt")" "$(awk '{print $2}' "$W/id_ed25519.pub")" > "$W/needles"
+          vm 'sudo tee /run/rocket-needles >/dev/null && sudo chmod 600 /run/rocket-needles' < "$W/needles"
+          rm -f "$W/needles"
+          rc=0
+          vm_sudo_script scripts/guest-sanitize.sh > "$W/sanitize.log" 2>&1 || rc=$?
+          cat "$W/sanitize.log"
+          grep -qx 'sanitize: done' "$W/sanitize.log" || { echo "sanitize did not finish (ssh exit $rc)" >&2; exit 1; }
+          grep -qx 'scan: no build secrets on disk' "$W/sanitize.log"
+          wait_qemu_exit "$W" 900
+
+      - name: Compress the image (qcow2, flattened, compressed clusters)
+        run: |
+          set -euo pipefail
+          mkdir -p "$W/out"
+          qemu-img convert -p -O qcow2 -c "$W/build.qcow2" "$W/out/rocket-ubuntu-desktop-24.04-amd64.qcow2"
+          qemu-img check "$W/out/rocket-ubuntu-desktop-24.04-amd64.qcow2"
+          qemu-img info "$W/out/rocket-ubuntu-desktop-24.04-amd64.qcow2"
+
+      - name: Boot-test the finished image
+        run: bash scripts/verify-boot.sh "$W/out/rocket-ubuntu-desktop-24.04-amd64.qcow2" "$W"
+
+      - name: Package the release files
+        run: |
+          set -euo pipefail
+          bash scripts/package.sh "$W/out/rocket-ubuntu-desktop-24.04-amd64.qcow2" "$W" "$ROCKET_REF" "$GITHUB_SHA" \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+      - name: Publish the GitHub release
+        if: ${{ inputs.publish }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="image-$(date -u +%Y%m%d-%H%M)-rocket-${ROCKET_REF:0:7}"
+          cd "$W/dist"
+          mapfile -t ASSETS < <(ls -1 | grep -v '^notes.md$')
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Ubuntu 24.04 desktop image (Rocket ${ROCKET_REF:0:7})" --notes-file notes.md "${ASSETS[@]}"
+          echo "release: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG"
+
+      - name: On failure, show the console log with secrets redacted
+        if: failure()
+        run: |
+          for f in "$W/console.log" "$W/verify/console.log"; do
+            if [ -f "$f" ]; then
+              echo "--- $f (last 300 lines, redacted)"
+              python3 -I scripts/redact.py "$f" "$W/vnc-password.txt" "$W/id_ed25519.pub" | tail -n 300 || true
+            fi
+          done
